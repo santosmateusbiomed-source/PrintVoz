@@ -1,4 +1,4 @@
-// PrintVoz - bolinha flutuante que tira prints e salva com numero + data + descricao automatica.
+﻿// PrintVoz - bolinha flutuante que tira prints e salva com numero + data + descricao automatica.
 // Compila com o csc.exe que ja vem no Windows 10 (C# 5, .NET Framework 4.x). Sem dependencias externas.
 using System;
 using System.Collections.Generic;
@@ -45,6 +45,28 @@ namespace BolinhaPrint
         [DllImport("gdi32.dll")] public static extern IntPtr CreateDIBSection(IntPtr hdc, ref BMI bmi, uint usage, out IntPtr bits, IntPtr section, uint offset);
         public const int WM_HOTKEY = 0x0312;
         public const uint MOD_NOREPEAT = 0x4000;
+        public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+        [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
+        [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int max);
+        [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+        public const uint WM_CLOSE = 0x0010;
+
+        // Pede para a janela principal do programa fechar, mesmo escondida na bandeja (nao forca).
+        public static void AskToClose(int processId, string titleStart)
+        {
+            EnumWindows(delegate(IntPtr h, IntPtr l)
+            {
+                uint p; GetWindowThreadProcessId(h, out p);
+                if (p == (uint)processId)
+                {
+                    StringBuilder s = new StringBuilder(300);
+                    GetWindowText(h, s, 300);
+                    if (s.ToString().StartsWith(titleStart, StringComparison.Ordinal)) PostMessage(h, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                }
+                return true;
+            }, IntPtr.Zero);
+        }
     }
 
     // Teclas de atalho oferecidas na tela de configuracao.
@@ -129,6 +151,9 @@ namespace BolinhaPrint
         public string Language = "pt";
         public bool Vertical;                                 // bolinhas empilhadas (uma sobre a outra)
         public int IdleStopSeconds = 10;                      // desliga o ditado apos tanto silencio (0 = nunca)
+        public bool ShowObs = ObsController.Installed();      // bolinhas da camera virtual (OBS)
+        public string VideoFile = "";                         // video gravado atual (camera virtual)
+        public int CamRecSeconds = 90;                        // duracao da gravacao da webcam
         public bool StartupAsked;                             // ja configurou o inicio automatico na 1a vez
         // Chave do Groq embutida (opcional; gratis em console.groq.com/keys).
         const string EmbeddedGroqKey = "";
@@ -203,6 +228,9 @@ namespace BolinhaPrint
                         c.Vertical = Bool(d, "Vertical", c.Vertical);
                         c.IdleStopSeconds = Math.Max(0, Math.Min(600, Int(d, "IdleStopSeconds", c.IdleStopSeconds)));
                         c.StartupAsked = Bool(d, "StartupAsked", c.StartupAsked);
+                        c.ShowObs = Bool(d, "ShowObs", c.ShowObs);
+                        c.VideoFile = Str(d, "VideoFile", c.VideoFile);
+                        c.CamRecSeconds = Math.Max(10, Math.Min(900, Int(d, "CamRecSeconds", c.CamRecSeconds)));
                     }
                 }
             }
@@ -234,6 +262,9 @@ namespace BolinhaPrint
                 d["Vertical"] = Vertical;
                 d["IdleStopSeconds"] = IdleStopSeconds;
                 d["StartupAsked"] = StartupAsked;
+                d["ShowObs"] = ShowObs;
+                d["VideoFile"] = VideoFile;
+                d["CamRecSeconds"] = CamRecSeconds;
                 File.WriteAllText(FilePath, new JavaScriptSerializer().Serialize(d), Encoding.UTF8);
             }
             catch (Exception ex) { Log.Write("Config.Save: " + ex); }
@@ -1095,16 +1126,18 @@ namespace BolinhaPrint
                 BackColor = Color.FromArgb(62, 69, 78);
                 DoubleBuffered = true;
                 Opacity = alpha;
-                using (GraphicsPath gp = new GraphicsPath())
-                {
-                    gp.AddEllipse(0, 0, S, S);
-                    Region = new Region(gp);
-                }
+                if (RoundShape)
+                    using (GraphicsPath gp = new GraphicsPath())
+                    {
+                        gp.AddEllipse(0, 0, S, S);
+                        Region = new Region(gp);
+                    }
             }
         }
 
         protected override bool ShowWithoutActivation { get { return true; } }
         protected virtual bool ClickThrough { get { return false; } }
+        protected virtual bool RoundShape { get { return true; } }
         protected override CreateParams CreateParams
         {
             get
@@ -1364,6 +1397,580 @@ namespace BolinhaPrint
         }
     }
 
+    // ===================== CAMERA VIRTUAL (usa o OBS Studio escondido como motor) =====================
+    // Senha do controle do OBS: criada neste computador e guardada na propria configuracao do OBS.
+    static class ObsAccess
+    {
+        public static string ConfigDir
+        {
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "obs-studio\\plugin_config\\obs-websocket"); }
+        }
+        public static string ConfigFile { get { return Path.Combine(ConfigDir, "config.json"); } }
+
+        public static string ReadPassword()
+        {
+            try
+            {
+                if (!File.Exists(ConfigFile)) return "";
+                Dictionary<string, object> d = new JavaScriptSerializer().DeserializeObject(File.ReadAllText(ConfigFile, Encoding.UTF8)) as Dictionary<string, object>;
+                object o;
+                if (d != null && d.TryGetValue("server_password", out o) && o != null) return o.ToString();
+            }
+            catch (Exception ex) { Log.Write("ObsAccess.ReadPassword: " + ex.Message); }
+            return "";
+        }
+
+        // Aproveita uma senha forte ja existente (para nao quebrar outros usos do OBS); senao cria uma ao acaso.
+        public static string PasswordToUse()
+        {
+            string p = ReadPassword();
+            if (p.Length >= 12) return p;
+            byte[] b = new byte[24];
+            using (RandomNumberGenerator rng = RandomNumberGenerator.Create()) rng.GetBytes(b);
+            return Convert.ToBase64String(b).Replace('+', 'A').Replace('/', 'B');
+        }
+
+        // Resposta ao desafio do obs-websocket v5.
+        public static string Answer(string password, string salt, string challenge)
+        {
+            using (SHA256 sha = SHA256.Create())
+            {
+                string secret = Convert.ToBase64String(sha.ComputeHash(Encoding.UTF8.GetBytes(password + salt)));
+                return Convert.ToBase64String(sha.ComputeHash(Encoding.UTF8.GetBytes(secret + challenge)));
+            }
+        }
+    }
+
+    // Fala com o OBS pelo protocolo obs-websocket v5 (embutido no OBS 28 ou mais novo).
+    class ObsClient
+    {
+        System.Net.WebSockets.ClientWebSocket ws;
+        int reqId;
+        readonly JavaScriptSerializer js = new JavaScriptSerializer();
+
+        public bool Connected { get { return ws != null && ws.State == System.Net.WebSockets.WebSocketState.Open; } }
+
+        public string Connect(int port, int timeoutMs)
+        {
+            try
+            {
+                Close();
+                ws = new System.Net.WebSockets.ClientWebSocket();
+                CancellationTokenSource cts = new CancellationTokenSource(timeoutMs);
+                ws.ConnectAsync(new Uri("ws://127.0.0.1:" + port), cts.Token).Wait();
+                Dictionary<string, object> hello = Receive(timeoutMs);
+                if (hello == null || Convert.ToInt32(hello["op"]) != 0) return "resposta inesperada do OBS";
+                Dictionary<string, object> hd = hello["d"] as Dictionary<string, object>;
+                Dictionary<string, object> auth = hd != null && hd.ContainsKey("authentication") ? hd["authentication"] as Dictionary<string, object> : null;
+                // Controle sem senha nao e aceito: qualquer um na mesma rede poderia comandar o OBS.
+                if (auth == null) { Close(); return "o controle do OBS está sem senha"; }
+                string password = ObsAccess.ReadPassword();
+                if (password.Length == 0) { Close(); return "não achei a senha do controle do OBS"; }
+                Dictionary<string, object> id = new Dictionary<string, object>();
+                id["op"] = 1;
+                Dictionary<string, object> idd = new Dictionary<string, object>();
+                idd["rpcVersion"] = 1;
+                idd["authentication"] = ObsAccess.Answer(password, Convert.ToString(auth["salt"]), Convert.ToString(auth["challenge"]));
+                id["d"] = idd;
+                Send(id);
+                Dictionary<string, object> ok = Receive(timeoutMs);
+                if (ok == null || Convert.ToInt32(ok["op"]) != 2) { Close(); return "o OBS recusou a senha"; }
+                return null;
+            }
+            catch (Exception ex)
+            {
+                Close();
+                Exception e = ex is AggregateException && ex.InnerException != null ? ex.InnerException : ex;
+                return e.Message;
+            }
+        }
+
+        public void Close()
+        {
+            try { if (ws != null) ws.Dispose(); } catch { }
+            ws = null;
+        }
+
+        void Send(Dictionary<string, object> msg)
+        {
+            byte[] b = Encoding.UTF8.GetBytes(js.Serialize(msg));
+            ws.SendAsync(new ArraySegment<byte>(b), System.Net.WebSockets.WebSocketMessageType.Text, true, CancellationToken.None).Wait();
+        }
+
+        Dictionary<string, object> Receive(int timeoutMs)
+        {
+            CancellationTokenSource cts = new CancellationTokenSource(timeoutMs);
+            byte[] buf = new byte[16384];
+            MemoryStream ms = new MemoryStream();
+            while (true)
+            {
+                System.Net.WebSockets.WebSocketReceiveResult r = ws.ReceiveAsync(new ArraySegment<byte>(buf), cts.Token).Result;
+                if (r.MessageType == System.Net.WebSockets.WebSocketMessageType.Close) throw new Exception("o OBS fechou a conexão");
+                ms.Write(buf, 0, r.Count);
+                if (r.EndOfMessage) break;
+            }
+            return js.DeserializeObject(Encoding.UTF8.GetString(ms.ToArray())) as Dictionary<string, object>;
+        }
+
+        // Retorna null se deu certo, ou o motivo do erro. 'resp' recebe responseData (pode ser null).
+        public string Request(string type, Dictionary<string, object> data, out Dictionary<string, object> resp)
+        {
+            resp = null;
+            if (!Connected) return "sem conexão com o OBS";
+            try
+            {
+                string rid = "pv" + (++reqId);
+                Dictionary<string, object> m = new Dictionary<string, object>();
+                m["op"] = 6;
+                Dictionary<string, object> d = new Dictionary<string, object>();
+                d["requestType"] = type;
+                d["requestId"] = rid;
+                if (data != null) d["requestData"] = data;
+                m["d"] = d;
+                Send(m);
+                for (int i = 0; i < 200; i++)
+                {
+                    Dictionary<string, object> r = Receive(20000);
+                    if (r == null || Convert.ToInt32(r["op"]) != 7) continue;       // ignora eventos
+                    Dictionary<string, object> rd = r["d"] as Dictionary<string, object>;
+                    if (rd == null || !string.Equals(Convert.ToString(rd["requestId"]), rid)) continue;
+                    Dictionary<string, object> st = rd["requestStatus"] as Dictionary<string, object>;
+                    bool okk = st != null && st.ContainsKey("result") && st["result"] is bool && (bool)st["result"];
+                    if (rd.ContainsKey("responseData")) resp = rd["responseData"] as Dictionary<string, object>;
+                    if (okk) return null;
+                    string com = st != null && st.ContainsKey("comment") && st["comment"] != null ? Convert.ToString(st["comment"]) : "";
+                    return type + " falhou" + (com.Length > 0 ? ": " + com : "");
+                }
+                return type + ": sem resposta";
+            }
+            catch (Exception ex)
+            {
+                Exception e = ex is AggregateException && ex.InnerException != null ? ex.InnerException : ex;
+                Log.Write("OBS " + type + ": " + e.Message);
+                return type + ": " + e.Message;
+            }
+        }
+
+        public static Dictionary<string, object> D(params object[] kv)
+        {
+            Dictionary<string, object> d = new Dictionary<string, object>();
+            for (int i = 0; i + 1 < kv.Length; i += 2) d[Convert.ToString(kv[i])] = kv[i + 1];
+            return d;
+        }
+    }
+
+    // Prepara o OBS (cenas, transicao suave, camera virtual) e executa as acoes das bolinhas.
+    class ObsController
+    {
+        public const string SceneCam = "PrintVoz Webcam", SceneVid = "PrintVoz Gravado", InCam = "PV Webcam", InVid = "PV Gravado";
+        public static string VideosDir
+        {
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "PrintVoz"); }
+        }
+
+        readonly object lk = new object();
+        readonly ObsClient c = new ObsClient();
+        bool ready;
+        public string Step = "";
+        public int Port = 4455;
+
+        public static string FindObsExe()
+        {
+            string[] roots = new string[] {
+                Environment.GetEnvironmentVariable("ProgramW6432"), Environment.GetEnvironmentVariable("ProgramFiles"),
+                Environment.GetEnvironmentVariable("ProgramFiles(x86)") };
+            foreach (string r in roots)
+            {
+                if (string.IsNullOrEmpty(r)) continue;
+                string p = Path.Combine(r, "obs-studio\\bin\\64bit\\obs64.exe");
+                if (File.Exists(p)) return p;
+            }
+            return null;
+        }
+        public static bool Installed() { return FindObsExe() != null; }
+
+        static bool ObsRunning()
+        {
+            try { return Process.GetProcessesByName("obs64").Length > 0; } catch { return false; }
+        }
+
+        // Liga o servidor WebSocket do OBS (so com o OBS fechado) e abre o OBS escondido, com a camera virtual.
+        string LaunchObs()
+        {
+            string exe = FindObsExe();
+            if (exe == null) return "não encontrei o OBS Studio neste computador. Instale em obsproject.com (é grátis).";
+            try
+            {
+                Directory.CreateDirectory(ObsAccess.ConfigDir);
+                string cf = ObsAccess.ConfigFile;
+                if (File.Exists(cf) && !File.Exists(cf + ".antes-do-printvoz")) File.Copy(cf, cf + ".antes-do-printvoz");
+                Dictionary<string, object> ws = ObsClient.D("alerts_enabled", false, "auth_required", true, "first_load", false,
+                    "server_enabled", true, "server_password", ObsAccess.PasswordToUse(), "server_port", Port);
+                File.WriteAllText(cf, new JavaScriptSerializer().Serialize(ws), new UTF8Encoding(false));
+                ProcessStartInfo psi = new ProcessStartInfo(exe, "--startvirtualcam --minimize-to-tray --disable-shutdown-check");
+                psi.WorkingDirectory = Path.GetDirectoryName(exe);
+                psi.UseShellExecute = false;
+                Process.Start(psi);
+                return null;
+            }
+            catch (Exception ex) { return "não consegui abrir o OBS: " + ex.Message; }
+        }
+
+        string R(string type, Dictionary<string, object> data, out Dictionary<string, object> resp)
+        {
+            Step = type;
+            resp = null;
+            string err = null;
+            // O OBS responde "not ready" enquanto ainda esta abrindo: espera e tenta de novo (ate ~45 s).
+            for (int i = 0; i < 45; i++)
+            {
+                err = c.Request(type, data, out resp);
+                if (err == null || err.IndexOf("not ready", StringComparison.OrdinalIgnoreCase) < 0) return err;
+                Thread.Sleep(1000);
+            }
+            return err;
+        }
+
+        // Garante conexao + cenas prontas. Retorna null se esta tudo certo.
+        public string EnsureReady()
+        {
+            lock (lk)
+            {
+                if (ready && c.Connected) return null;
+                ready = false;
+                string err = c.Connect(Port, 2500);
+                if (err != null)
+                {
+                    if (ObsRunning())
+                        return "o OBS está aberto, mas o PrintVoz não conseguiu entrar nele com senha (" + err + "). Feche o OBS por completo (inclusive na bandeja) e clique de novo: o PrintVoz o reabre já protegido.";
+                    string le = LaunchObs();
+                    if (le != null) return le;
+                    err = "o OBS demorou para abrir";
+                    for (int i = 0; i < 30 && err != null; i++)
+                    {
+                        Thread.Sleep(1000);
+                        err = c.Connect(Port, 2500);
+                    }
+                    if (err != null) return "não consegui falar com o OBS (" + err + ")";
+                }
+                err = Setup();
+                if (err != null) return err;
+                ready = true;
+                return null;
+            }
+        }
+
+        static List<object> Arr(Dictionary<string, object> resp, string key)
+        {
+            List<object> l = new List<object>();
+            object o;
+            if (resp != null && resp.TryGetValue(key, out o) && o is System.Collections.IEnumerable && !(o is string))
+                foreach (object x in (System.Collections.IEnumerable)o) l.Add(x);
+            return l;
+        }
+        static string Field(object item, string key)
+        {
+            Dictionary<string, object> d = item as Dictionary<string, object>;
+            object o; if (d != null && d.TryGetValue(key, out o) && o != null) return Convert.ToString(o);
+            return "";
+        }
+
+        public string VideoFile = "";
+
+        string Setup()
+        {
+            Dictionary<string, object> resp; string err;
+            err = R("GetVideoSettings", null, out resp); if (err != null) return err;
+            double W = 1280, H = 720;
+            try { W = Convert.ToDouble(resp["baseWidth"]); H = Convert.ToDouble(resp["baseHeight"]); } catch { }
+
+            err = R("GetSceneList", null, out resp); if (err != null) return err;
+            bool hasCam = false, hasVid = false;
+            foreach (object s in Arr(resp, "scenes")) { string n = Field(s, "sceneName"); if (n == SceneCam) hasCam = true; if (n == SceneVid) hasVid = true; }
+            err = R("GetInputList", null, out resp); if (err != null) return err;
+            bool inCam = false, inVid = false;
+            foreach (object s in Arr(resp, "inputs")) { string n = Field(s, "inputName"); if (n == InCam) inCam = true; if (n == InVid) inVid = true; }
+
+            if (!hasCam) { err = R("CreateScene", ObsClient.D("sceneName", SceneCam), out resp); if (err != null) return err; }
+            if (!hasVid) { err = R("CreateScene", ObsClient.D("sceneName", SceneVid), out resp); if (err != null) return err; }
+            if (!inCam)
+            {
+                err = R("CreateInput", ObsClient.D("sceneName", SceneCam, "inputName", InCam, "inputKind", "dshow_input", "inputSettings", new Dictionary<string, object>(), "sceneItemEnabled", true), out resp);
+                if (err != null) return err;
+                err = R("GetInputPropertiesListPropertyItems", ObsClient.D("inputName", InCam, "propertyName", "video_device_id"), out resp);
+                if (err == null)
+                {
+                    string pick = null;
+                    foreach (object it in Arr(resp, "propertyItems"))
+                    {
+                        string name = Field(it, "itemName");
+                        string low = name.ToLowerInvariant();
+                        if (low.Contains("obs") || low.Contains("virtual") || low.Contains("softcam")) continue;
+                        pick = Field(it, "itemValue");
+                        break;
+                    }
+                    if (pick != null)
+                        R("SetInputSettings", ObsClient.D("inputName", InCam, "inputSettings", ObsClient.D("video_device_id", pick), "overlay", true), out resp);
+                    else Log.Write("OBS: nenhuma webcam encontrada na lista");
+                }
+                Fit(SceneCam, InCam, W, H);
+            }
+            if (!inVid)
+            {
+                Dictionary<string, object> st = ObsClient.D("looping", true, "close_when_inactive", false, "restart_on_activate", true, "is_local_file", true);
+                if (VideoFile.Length > 0) st["local_file"] = VideoFile;
+                err = R("CreateInput", ObsClient.D("sceneName", SceneVid, "inputName", InVid, "inputKind", "ffmpeg_source", "inputSettings", st, "sceneItemEnabled", true), out resp);
+                if (err != null) return err;
+                Fit(SceneVid, InVid, W, H);
+            }
+
+            // transicao suave (nome varia com o idioma do OBS: procura pelo tipo "fade")
+            err = R("GetSceneTransitionList", null, out resp);
+            if (err == null)
+            {
+                foreach (object t in Arr(resp, "transitions"))
+                    if (Field(t, "transitionKind") == "fade_transition")
+                    {
+                        R("SetCurrentSceneTransition", ObsClient.D("transitionName", Field(t, "transitionName")), out resp);
+                        break;
+                    }
+                R("SetCurrentSceneTransitionDuration", ObsClient.D("transitionDuration", 700), out resp);
+            }
+            // gravacoes vao para Videos\PrintVoz
+            try
+            {
+                Directory.CreateDirectory(VideosDir);
+                R("SetProfileParameter", ObsClient.D("parameterCategory", "SimpleOutput", "parameterName", "FilePath", "parameterValue", VideosDir), out resp);
+                R("SetProfileParameter", ObsClient.D("parameterCategory", "AdvOut", "parameterName", "RecFilePath", "parameterValue", VideosDir), out resp);
+            }
+            catch { }
+            // camera virtual ligada; por regra, comeca na webcam real
+            err = R("GetVirtualCamStatus", null, out resp);
+            bool active = false;
+            try { active = resp != null && (bool)resp["outputActive"]; } catch { }
+            if (!active) R("StartVirtualCam", null, out resp);
+            err = R("SetCurrentProgramScene", ObsClient.D("sceneName", SceneCam), out resp);
+            return err;
+        }
+
+        void Fit(string scene, string source, double W, double H)
+        {
+            Dictionary<string, object> resp;
+            if (R("GetSceneItemId", ObsClient.D("sceneName", scene, "sourceName", source), out resp) != null || resp == null) return;
+            R("SetSceneItemTransform", ObsClient.D("sceneName", scene, "sceneItemId", resp["sceneItemId"],
+                "sceneItemTransform", ObsClient.D("positionX", 0.0, "positionY", 0.0, "boundsType", "OBS_BOUNDS_SCALE_INNER", "boundsWidth", W, "boundsHeight", H, "boundsAlignment", 0)), out resp);
+        }
+
+        public string ShowScene(string scene)
+        {
+            lock (lk)
+            {
+                string err = EnsureReady(); if (err != null) return err;
+                Dictionary<string, object> resp;
+                err = R("GetVirtualCamStatus", null, out resp);
+                bool active = false;
+                try { active = resp != null && (bool)resp["outputActive"]; } catch { }
+                if (!active) { err = R("StartVirtualCam", null, out resp); if (err != null) return err; }   // religa se estava desligada
+                return R("SetCurrentProgramScene", ObsClient.D("sceneName", scene), out resp);
+            }
+        }
+
+        // Desliga a camera virtual (os programas de reuniao deixam de receber imagem).
+        // Fecha o OBS Studio (e com ele a camera virtual).
+        public string Quit()
+        {
+            lock (lk)
+            {
+                try
+                {
+                    if (ready && c.Connected)
+                    {
+                        Dictionary<string, object> r;
+                        c.Request("StopVirtualCam", null, out r);
+                        // O OBS desliga a camera aos poucos: fechar antes disso faz aparecer a pergunta "Saidas ativas".
+                        for (int i = 0; i < 25; i++)
+                        {
+                            if (c.Request("GetVirtualCamStatus", null, out r) != null || r == null || !(r["outputActive"] is bool) || !(bool)r["outputActive"]) break;
+                            Thread.Sleep(200);
+                        }
+                        Thread.Sleep(600);
+                    }
+                }
+                catch (Exception ex) { Log.Write("OBS Quit: " + ex.Message); }
+                try { c.Close(); } catch { }
+                ready = false;
+                // Pede ao OBS para fechar. Nunca forca: forcar estraga gravacao e faz o OBS travar numa pergunta na abertura seguinte.
+                try { foreach (Process p in Process.GetProcessesByName("obs64")) { try { Native.AskToClose(p.Id, "OBS "); } catch { } } } catch { }
+                DateTime end = DateTime.Now.AddSeconds(10);
+                while (DateTime.Now < end && ObsRunning()) Thread.Sleep(250);
+                if (ObsRunning()) return "o OBS não fechou. Veja o ícone dele ao lado do relógio: ele pode estar pedindo uma confirmação.";
+                return null;
+            }
+        }
+
+        public string StopCam()
+        {
+            lock (lk)
+            {
+                if (!ready || !c.Connected) return null;     // OBS nem esta ligado: nada a desligar
+                Dictionary<string, object> resp;
+                return R("StopVirtualCam", null, out resp);
+            }
+        }
+
+        public string SetVideo(string path)
+        {
+            lock (lk)
+            {
+                VideoFile = path;
+                string err = EnsureReady(); if (err != null) return err;
+                Dictionary<string, object> resp;
+                err = R("SetInputSettings", ObsClient.D("inputName", InVid, "inputSettings",
+                    ObsClient.D("local_file", path, "is_local_file", true, "looping", true, "close_when_inactive", false, "restart_on_activate", true), "overlay", true), out resp);
+                if (err != null) return err;
+                R("TriggerMediaInputAction", ObsClient.D("inputName", InVid, "mediaAction", "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_RESTART"), out resp);
+                return null;
+            }
+        }
+
+        // Grava a webcam: garante a cena da webcam no ar e comeca a gravar.
+        public string StartRecord()
+        {
+            lock (lk)
+            {
+                string err = EnsureReady(); if (err != null) return err;
+                Dictionary<string, object> resp;
+                err = R("SetCurrentProgramScene", ObsClient.D("sceneName", SceneCam), out resp); if (err != null) return err;
+                Thread.Sleep(900);                                  // deixa a transicao terminar
+                return R("StartRecord", null, out resp);
+            }
+        }
+
+        public string StopRecord(out string path)
+        {
+            lock (lk)
+            {
+                path = null;
+                Dictionary<string, object> resp;
+                string err = R("StopRecord", null, out resp);
+                if (err == null && resp != null && resp.ContainsKey("outputPath")) path = Convert.ToString(resp["outputPath"]);
+                return err;
+            }
+        }
+    }
+
+    // Bolinhas da camera virtual: "webcam ao vivo" e "video gravado". Cada uma tem uma bolinha pequena (gravar / escolher video).
+    class ObsBall : LayeredForm
+    {
+        const float IdleAlpha = 0.38f, HoverAlpha = 1.0f;
+        readonly bool isCam;
+        bool hover, active, recording;
+        double phase;
+        public BallForm Pair;
+        public event EventHandler Clicked, BadgeClicked;
+        Rectangle badge = new Rectangle(29, 29, 18, 18);
+        System.Windows.Forms.Timer anim = new System.Windows.Forms.Timer();
+
+        public ObsBall(bool camera)
+        {
+            isCam = camera;
+            anim.Interval = 60;
+            anim.Tick += delegate { phase += 0.25; alpha = (float)(0.75 + 0.25 * (0.5 + 0.5 * Math.Sin(phase))); Redraw(); };
+        }
+        protected override int Dim { get { return S + 6; } }
+
+        // active = esta e a imagem que sai na camera virtual agora
+        public bool IsActive { get { return active; } }
+        public void SetActive(bool a) { active = a; SetAlpha(hover || active || recording ? HoverAlpha : IdleAlpha); }
+        public void SetRecording(bool r)
+        {
+            recording = r;
+            if (r) anim.Start(); else anim.Stop();
+            SetAlpha(hover || active || recording ? HoverAlpha : IdleAlpha);
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { hover = true; SetAlpha(HoverAlpha); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; SetAlpha(active || recording ? HoverAlpha : IdleAlpha); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left && Pair != null) Pair.PairDown(); base.OnMouseDown(e); }
+        protected override void OnMouseMove(MouseEventArgs e) { if (Pair != null) Pair.PairMove(); base.OnMouseMove(e); }
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (e.Button != MouseButtons.Left) return;
+            if (Pair != null && Pair.PairUp()) return;
+            if (badge.Contains(e.Location) && BadgeClicked != null) BadgeClicked(this, EventArgs.Empty);
+            else if (Clicked != null) Clicked(this, EventArgs.Empty);
+        }
+
+        protected override void DrawContent(Graphics g)
+        {
+            RectangleF body = new RectangleF(0, 0, S, S);
+            Color c1 = isCam ? Color.FromArgb(108, 128, 156) : Color.FromArgb(128, 118, 150);
+            Color c2 = isCam ? Color.FromArgb(46, 62, 86) : Color.FromArgb(66, 52, 90);
+            using (LinearGradientBrush br = new LinearGradientBrush(body, c1, c2, 60f))
+                g.FillEllipse(br, body);
+            if (active)
+                using (Pen ring = new Pen(Color.FromArgb(255, 70, 210, 120), 2.6f))
+                    g.DrawEllipse(ring, 1.3f, 1.3f, S - 2.6f, S - 2.6f);           // anel verde = esta no ar
+            Color ink = Color.FromArgb(245, 247, 247, 247);
+            using (SolidBrush fill = new SolidBrush(ink))
+            using (Pen pen = new Pen(ink, 1.9f))
+            {
+                pen.LineJoin = LineJoin.Round;
+                if (isCam)
+                {
+                    // camera: corpo, lente e salienciazinha em cima
+                    using (GraphicsPath gp = RoundRect(11, 15, 22, 15, 3.5f)) g.FillPath(fill, gp);
+                    g.FillRectangle(fill, 17, 12.5f, 10, 4);
+                    using (SolidBrush lens = new SolidBrush(Color.FromArgb(255, 48, 62, 86))) g.FillEllipse(lens, 17.2f, 17.4f, 9.6f, 9.6f);
+                    g.FillEllipse(fill, 19.4f, 19.6f, 5.2f, 5.2f);
+                }
+                else
+                {
+                    // video: tela com triangulo de "play"
+                    using (GraphicsPath gp = RoundRect(10, 13, 24, 18, 3.5f)) g.FillPath(fill, gp);
+                    using (SolidBrush tri = new SolidBrush(Color.FromArgb(255, 66, 52, 90)))
+                        g.FillPolygon(tri, new PointF[] { new PointF(19, 17.5f), new PointF(19, 26.5f), new PointF(27, 22) });
+                }
+            }
+            if (hover || recording) DrawBadge(g);
+        }
+
+        static GraphicsPath RoundRect(float x, float y, float w, float h, float r)
+        {
+            GraphicsPath p = new GraphicsPath();
+            p.AddArc(x, y, 2 * r, 2 * r, 180, 90);
+            p.AddArc(x + w - 2 * r, y, 2 * r, 2 * r, 270, 90);
+            p.AddArc(x + w - 2 * r, y + h - 2 * r, 2 * r, 2 * r, 0, 90);
+            p.AddArc(x, y + h - 2 * r, 2 * r, 2 * r, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        void DrawBadge(Graphics g)
+        {
+            float cx = badge.X + badge.Width / 2f, cy = badge.Y + badge.Height / 2f;
+            bool rec = isCam && recording;
+            using (SolidBrush b = new SolidBrush(rec ? Color.FromArgb(255, 214, 36, 36) : Color.FromArgb(255, 30, 22, 26)))
+                g.FillEllipse(b, badge.X, badge.Y, badge.Width, badge.Height);
+            using (Pen ring = new Pen(Color.White, 1.5f))
+                g.DrawEllipse(ring, badge.X + 0.75f, badge.Y + 0.75f, badge.Width - 1.5f, badge.Height - 1.5f);
+            if (rec)
+                g.FillRectangle(Brushes.White, cx - 3.4f, cy - 3.4f, 6.8f, 6.8f);                 // parar
+            else if (isCam)
+                using (SolidBrush r = new SolidBrush(Color.FromArgb(255, 238, 64, 64))) g.FillEllipse(r, cx - 4.6f, cy - 4.6f, 9.2f, 9.2f);   // REC
+            else
+            {
+                // pasta (escolher outro video)
+                using (SolidBrush f = new SolidBrush(Color.FromArgb(255, 250, 210, 90)))
+                {
+                    g.FillRectangle(f, cx - 5f, cy - 2.6f, 10f, 6.4f);
+                    g.FillRectangle(f, cx - 5f, cy - 4.2f, 4.2f, 2.2f);
+                }
+            }
+        }
+    }
+
     // Aviso pequeno ao lado da bolinha (nao rouba o foco).
     class ToastForm : Form
     {
@@ -1560,7 +2167,7 @@ namespace BolinhaPrint
         public bool QuitRequested;
         TextBox txtFolder, txtKey, txtGroq;
         RadioButton rFull, rCrop, rAuto, rAsk;
-        CheckBox chkAI, chkStart, chkMic;
+        CheckBox chkAI, chkStart, chkMic, chkObs;
         ComboBox cmbHot, cmbHot2;
         NumericUpDown numNext, numIdle;
 
@@ -1594,7 +2201,7 @@ namespace BolinhaPrint
             ShowInTaskbar = false;
             TopMost = true;
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(440, 654);
+            ClientSize = new Size(440, 684);
 
             Label l1 = Put(new Label(), 12, 12, 416, 18);
             l1.Text = "Pasta onde os prints são salvos";
@@ -1670,28 +2277,32 @@ namespace BolinhaPrint
             chkStart.Text = "Abrir a bolinha junto com o Windows";
             chkStart.Checked = Startup.IsOn();
 
-            Label lIdle = Put(new Label(), 12, 530, 336, 20);
+            chkObs = Put(new CheckBox(), 12, 524, 416, 22);
+            chkObs.Text = "Mostrar as bolinhas da câmera virtual (precisa do OBS Studio)";
+            chkObs.Checked = cfg.ShowObs;
+
+            Label lIdle = Put(new Label(), 12, 556, 336, 20);
             lIdle.Text = "Parar o ditado após X s sem falar (0 = nunca)";
-            numIdle = Put(new NumericUpDown(), 352, 526, 76, 24);
+            numIdle = Put(new NumericUpDown(), 352, 552, 76, 24);
             numIdle.Minimum = 0; numIdle.Maximum = 600;
             numIdle.Value = Math.Max(0, Math.Min(600, cfg.IdleStopSeconds));
 
-            Button btnDesk = Put(new Button(), 12, 560, 416, 28);
+            Button btnDesk = Put(new Button(), 12, 588, 416, 28);
             btnDesk.Text = "Criar atalho na Área de Trabalho (opcional)";
             btnDesk.Click += delegate
             {
                 btnDesk.Text = Startup.CreateDesktopShortcut() ? "Atalho criado na Área de Trabalho ✓" : "Não consegui criar o atalho";
             };
 
-            Button btnQuit = Put(new Button(), 12, 608, 140, 34);
+            Button btnQuit = Put(new Button(), 12, 636, 140, 34);
             btnQuit.Text = "Fechar o programa";
             btnQuit.Click += delegate { QuitRequested = true; DialogResult = DialogResult.Cancel; Close(); };
 
-            Button btnCancel = Put(new Button(), 226, 608, 96, 34);
+            Button btnCancel = Put(new Button(), 226, 636, 96, 34);
             btnCancel.Text = "Cancelar";
             btnCancel.DialogResult = DialogResult.Cancel;
 
-            Button btnSave = Put(new Button(), 328, 608, 100, 34);
+            Button btnSave = Put(new Button(), 328, 636, 100, 34);
             btnSave.Text = "Salvar";
             btnSave.UseVisualStyleBackColor = false;
             btnSave.FlatStyle = FlatStyle.Flat;
@@ -1716,12 +2327,85 @@ namespace BolinhaPrint
             cfg.HotKey = Convert.ToString(cmbHot.SelectedItem);
             cfg.HotKey2 = Convert.ToString(cmbHot2.SelectedItem);
             cfg.ShowMic = chkMic.Checked;
+            cfg.ShowObs = chkObs.Checked;
             cfg.SetKey(txtKey.Text);
             cfg.SetGroqKey(txtGroq.Text);
             cfg.NextNumber = (int)numNext.Value;
             cfg.IdleStopSeconds = (int)numIdle.Value;
             cfg.Save();
             if (chkStart.Checked != Startup.IsOn()) Startup.Set(chkStart.Checked);
+        }
+    }
+
+    // Setinha discreta: recolhe/abre as bolinhas de baixo. dir: 0 cima, 1 baixo, 2 esquerda, 3 direita (para onde aponta).
+    class ArrowForm : LayeredForm
+    {
+        const float IdleAlpha = 0.45f, HoverAlpha = 1.0f;
+        int dir;
+        bool hover;
+        public event EventHandler Clicked;
+        public ArrowForm() { if (Environment.OSVersion.Platform != PlatformID.Win32NT) { BackColor = Color.FromArgb(70, 72, 80); } }
+        protected override int Dim { get { return 24; } }
+        protected override bool RoundShape { get { return false; } }
+        public void SetDir(int d) { if (d != dir) { dir = d; Redraw(); } }
+        protected override void OnMouseEnter(EventArgs e) { hover = true; SetAlpha(HoverAlpha); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; SetAlpha(IdleAlpha); base.OnMouseLeave(e); }
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (e.Button == MouseButtons.Left && ClientRectangle.Contains(e.Location) && Clicked != null) Clicked(this, EventArgs.Empty);
+        }
+        protected override void DrawContent(Graphics g)
+        {
+            bool vert = dir < 2;
+            float w = vert ? 22f : 14f, h = vert ? 14f : 22f;
+            RectangleF r = new RectangleF((24f - w) / 2f, (24f - h) / 2f, w, h);
+            float rad = Math.Min(w, h);
+            using (GraphicsPath gp = new GraphicsPath())
+            {
+                gp.AddArc(r.X, r.Y, rad, rad, 180, 90); gp.AddArc(r.Right - rad, r.Y, rad, rad, 270, 90);
+                gp.AddArc(r.Right - rad, r.Bottom - rad, rad, rad, 0, 90); gp.AddArc(r.X, r.Bottom - rad, rad, rad, 90, 90);
+                gp.CloseFigure();
+                using (SolidBrush b = new SolidBrush(Color.FromArgb(255, 70, 72, 80))) g.FillPath(b, gp);
+            }
+            float cx = 12f, cy = 12f, a = 3.2f;
+            PointF[] pts;
+            if (dir == 0) pts = new PointF[] { new PointF(cx - 2 * a, cy + a * .8f), new PointF(cx, cy - a * .8f), new PointF(cx + 2 * a, cy + a * .8f) };
+            else if (dir == 1) pts = new PointF[] { new PointF(cx - 2 * a, cy - a * .8f), new PointF(cx, cy + a * .8f), new PointF(cx + 2 * a, cy - a * .8f) };
+            else if (dir == 2) pts = new PointF[] { new PointF(cx + a * .8f, cy - 2 * a), new PointF(cx - a * .8f, cy), new PointF(cx + a * .8f, cy + 2 * a) };
+            else pts = new PointF[] { new PointF(cx - a * .8f, cy - 2 * a), new PointF(cx + a * .8f, cy), new PointF(cx - a * .8f, cy + 2 * a) };
+            using (Pen pen = new Pen(Color.FromArgb(255, 238, 238, 242), 1.9f))
+            {
+                pen.LineJoin = LineJoin.Round; pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round;
+                g.DrawLines(pen, pts);
+            }
+        }
+    }
+
+    // Botao vermelho pequeno: encerra o OBS Studio que ficou escondido.
+    class QuitForm : LayeredForm
+    {
+        const float IdleAlpha = 0.5f, HoverAlpha = 1.0f;
+        public event EventHandler Clicked;
+        public QuitForm() { if (Environment.OSVersion.Platform != PlatformID.Win32NT) { BackColor = Color.FromArgb(150, 55, 55); } }
+        protected override int Dim { get { return 20; } }
+        protected override bool RoundShape { get { return false; } }
+        protected override void OnMouseEnter(EventArgs e) { SetAlpha(HoverAlpha); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { SetAlpha(IdleAlpha); base.OnMouseLeave(e); }
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (e.Button == MouseButtons.Left && ClientRectangle.Contains(e.Location) && Clicked != null) Clicked(this, EventArgs.Empty);
+        }
+        protected override void DrawContent(Graphics g)
+        {
+            using (SolidBrush b = new SolidBrush(Color.FromArgb(255, 160, 52, 52))) g.FillEllipse(b, 1f, 1f, 18f, 18f);
+            using (Pen pen = new Pen(Color.FromArgb(255, 255, 255, 255), 1.8f))
+            {
+                pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round;
+                g.DrawArc(pen, 5.4f, 5.6f, 9.2f, 9.2f, -55, 290);
+                g.DrawLine(pen, 10f, 4.6f, 10f, 10f);
+            }
         }
     }
 
@@ -1733,10 +2417,20 @@ namespace BolinhaPrint
         Config cfg;
         ToastForm toast;
         MicForm mic;
-        GhostForm ghostA, ghostB;
+        GhostForm ghostA;
+        GhostForm[] ghostsF = new GhostForm[3];
+        ObsBall camBall, vidBall;
+        ArrowForm arrow;
+        QuitForm quit;
+        bool expanded;
+        readonly ObsController obs = new ObsController();
+        bool camRec;
+        System.Windows.Forms.Timer recTimer = new System.Windows.Forms.Timer();
+        List<Form> hiddenForCapture = new List<Form>();
+        Point[] fStart = new Point[3], planF = new Point[3];
         Dictation dict;
         bool hover, down, dragging, busy, settingsOpen, planVertical;
-        Point downScreen, ballStart, micStart, planBall, planMic;
+        Point downScreen, ballStart, planBall;
         Rectangle gearRect = new Rectangle(29, 29, 18, 18);   // metade dentro, metade fora da bolinha: dificil clicar sem querer
         System.Windows.Forms.Timer topTimer = new System.Windows.Forms.Timer();
         ContextMenuStrip menu = new ContextMenuStrip();
@@ -1751,7 +2445,18 @@ namespace BolinhaPrint
             mic.Clicked += delegate { ToggleDictation(); };
             mic.RecorderClicked += delegate { ToggleRecorder(); };
             ghostA = new GhostForm(true);
-            ghostB = new GhostForm(false);
+            for (int gi = 0; gi < 3; gi++) ghostsF[gi] = new GhostForm(false);
+            camBall = new ObsBall(true); camBall.Pair = this;
+            vidBall = new ObsBall(false); vidBall.Pair = this;
+            camBall.Clicked += delegate { CamClick(); };
+            camBall.BadgeClicked += delegate { CamRecToggle(); };
+            vidBall.Clicked += delegate { VidClick(); };
+            vidBall.BadgeClicked += delegate { VidPick(false); };
+            recTimer.Tick += delegate { StopCamRec(); };
+            arrow = new ArrowForm();
+            arrow.Clicked += delegate { expanded = !expanded; PositionMic(); ApplyVisibility(); };
+            quit = new QuitForm();
+            quit.Clicked += delegate { QuitObs(); };
 
             Rectangle vs = SystemInformation.VirtualScreen;
             Rectangle wa = Screen.PrimaryScreen.WorkingArea;
@@ -1797,8 +2502,10 @@ namespace BolinhaPrint
                 if (settingsOpen || dragging) return;
                 if (Visible && !busy)
                     Native.SetWindowPos(Handle, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
-                if (mic != null && mic.Visible && !busy)
-                    Native.SetWindowPos(mic.Handle, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+                List<Form> tops = Wanted(); tops.Add(arrow); tops.Add(quit);
+                foreach (Form f in tops)
+                    if (f.Visible && !busy)
+                        Native.SetWindowPos(f.Handle, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
             };
             topTimer.Start();
         }
@@ -1843,12 +2550,23 @@ namespace BolinhaPrint
         protected override void OnMouseLeave(EventArgs e) { hover = false; SetAlpha(down ? HoverAlpha : IdleAlpha); base.OnMouseLeave(e); }
 
         // ---- arrastar as duas bolinhas juntas ----
+        // Bolinhas que andam junto com a do print (do lado de dentro da tela), na ordem: microfone, webcam, video.
+        List<Form> Wanted()
+        {
+            List<Form> l = new List<Form>();
+            if (!expanded) return l;
+            if (cfg.ShowMic && mic != null) l.Add(mic);
+            if (cfg.ShowObs && camBall != null) { l.Add(camBall); l.Add(vidBall); }
+            return l;
+        }
+
         public void PairDown()
         {
             down = true; dragging = false;
             downScreen = Cursor.Position;
             ballStart = Location;
-            micStart = mic.Location;
+            List<Form> w = Wanted();
+            for (int k = 0; k < w.Count && k < 3; k++) fStart[k] = w[k].Location;
             planVertical = cfg.Vertical;
         }
 
@@ -1861,16 +2579,19 @@ namespace BolinhaPrint
             {
                 if (Math.Abs(dx) <= 4 && Math.Abs(dy) <= 4) return;
                 dragging = true;
+                arrow.Visible = false; quit.Visible = false;
             }
             Location = new Point(ballStart.X + dx, ballStart.Y + dy);
-            if (mic.Visible) mic.Location = new Point(micStart.X + dx, micStart.Y + dy);
+            List<Form> w = Wanted();
+            for (int k = 0; k < w.Count && k < 3; k++)
+                if (w[k].Visible) w[k].Location = new Point(fStart[k].X + dx, fStart[k].Y + dy);
             ComputePlan(cur);
             ghostA.Location = planBall;
             if (!ghostA.Visible) ghostA.Show();
-            if (mic.Visible)
+            for (int k = 0; k < w.Count && k < 3; k++)
             {
-                ghostB.Location = planMic;
-                if (!ghostB.Visible) ghostB.Show();
+                ghostsF[k].Location = planF[k];
+                if (!ghostsF[k].Visible) ghostsF[k].Show();
             }
         }
 
@@ -1881,19 +2602,21 @@ namespace BolinhaPrint
             down = false;
             bool was = dragging;
             dragging = false;
-            ghostA.Hide(); ghostB.Hide();
+            ghostA.Hide();
+            foreach (GhostForm g in ghostsF) g.Hide();
             if (was)
             {
                 cfg.Vertical = planVertical;
                 Location = planBall;
                 PositionMic();
+                ApplyVisibility();
                 cfg.BallX = Left; cfg.BallY = Top; cfg.Save();
             }
             if (!hover) SetAlpha(IdleAlpha);
             return was;
         }
 
-        // Pelo cursor: canto da tela mais proximo e, pela direcao do arrasto, o formato do par.
+        // Pelo cursor: canto da tela mais proximo e, pela direcao do arrasto, o formato do conjunto.
         // Perto da lateral e "mais acima/abaixo" -> uma bolinha em cima da outra.
         // Perto do chao/teto e "mais para dentro" -> lado a lado.
         void ComputePlan(Point cur)
@@ -1907,10 +2630,12 @@ namespace BolinhaPrint
             else if (ax - ay > S / 2) planVertical = false;
             planBall = new Point(right ? wa.Right - S - CornerGap : wa.Left + CornerGap,
                                  bottom ? wa.Bottom - S - CornerGap : wa.Top + CornerGap);
-            if (planVertical)
-                planMic = new Point(planBall.X, bottom ? planBall.Y - S - PairGap : planBall.Y + S + PairGap);
-            else
-                planMic = new Point(right ? planBall.X - S - PairGap : planBall.X + S + PairGap, planBall.Y);
+            for (int k = 0; k < 3; k++)
+            {
+                int off = (S + PairGap) * (k + 1);
+                if (planVertical) planF[k] = new Point(planBall.X, bottom ? planBall.Y - off : planBall.Y + off);
+                else planF[k] = new Point(right ? planBall.X - off : planBall.X + off, planBall.Y);
+            }
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
@@ -1954,8 +2679,8 @@ namespace BolinhaPrint
             if (mic != null)
             {
                 if (!cfg.ShowMic) StopDictation();
-                mic.Visible = cfg.ShowMic;
                 PositionMic();
+                ApplyVisibility();
             }
         }
 
@@ -1966,8 +2691,35 @@ namespace BolinhaPrint
             Rectangle wa = Screen.FromRectangle(Bounds).WorkingArea;
             bool right = (Left + S / 2) > (wa.Left + wa.Width / 2);
             bool bottom = (Top + S / 2) > (wa.Top + wa.Height / 2);
-            if (cfg.Vertical) mic.Location = new Point(Left, bottom ? Top - S - PairGap : Top + S + PairGap);
-            else mic.Location = new Point(right ? Left - S - PairGap : Left + S + PairGap, Top);
+            List<Form> w = Wanted();
+            for (int k = 0; k < w.Count; k++)
+            {
+                int off = (S + PairGap) * (k + 1);
+                if (cfg.Vertical) w[k].Location = new Point(Left, bottom ? Top - off : Top + off);
+                else w[k].Location = new Point(right ? Left - off : Left + off, Top);
+            }
+            if (arrow == null) return;
+            int gx = cfg.Vertical ? 0 : (right ? -1 : 1), gy = cfg.Vertical ? (bottom ? -1 : 1) : 0;
+            int n = w.Count;
+            int edge = S / 2 + (S + PairGap) * n;
+            int d1 = edge + 6 + 7, d2 = edge + 6 + 14 + 4 + 9;
+            int cx0 = Left + S / 2, cy0 = Top + S / 2;
+            arrow.Location = new Point(cx0 + gx * d1 - 12, cy0 + gy * d1 - 12);
+            quit.Location = new Point(cx0 + gx * d2 - 10, cy0 + gy * d2 - 10);
+            int dir = gy < 0 ? 0 : gy > 0 ? 1 : gx < 0 ? 2 : 3;
+            if (expanded) dir = dir ^ 1;          // aberto: aponta de volta (recolher)
+            arrow.SetDir(dir);
+        }
+
+        // Mostra/esconde as bolinhas conforme aberto/recolhido.
+        void ApplyVisibility()
+        {
+            if (mic == null || arrow == null) return;
+            mic.Visible = expanded && cfg.ShowMic;
+            camBall.Visible = expanded && cfg.ShowObs;
+            vidBall.Visible = expanded && cfg.ShowObs;
+            arrow.Visible = (cfg.ShowMic || cfg.ShowObs) && !dragging;
+            quit.Visible = expanded && cfg.ShowObs && !dragging;
         }
 
         protected override void OnLocationChanged(EventArgs e)
@@ -1982,7 +2734,7 @@ namespace BolinhaPrint
             if (mic != null)
             {
                 PositionMic();
-                mic.Visible = cfg.ShowMic;
+                ApplyVisibility();
             }
         }
 
@@ -1991,6 +2743,7 @@ namespace BolinhaPrint
             Dictation dd = dict;
             StopDictation();
             if (dd != null && dd.FileMode) dd.WaitStopped(2500);   // deixa terminar de gravar o arquivo
+            if (camRec) { try { string pth; obs.StopRecord(out pth); } catch { } }
             base.OnFormClosed(e);
         }
 
@@ -2166,19 +2919,155 @@ namespace BolinhaPrint
             return o;
         }
 
+        void HideFollowers()
+        {
+            hiddenForCapture.Clear();
+            foreach (Form f in Wanted()) if (f.Visible) { hiddenForCapture.Add(f); f.Visible = false; }
+            foreach (Form f in new Form[] { arrow, quit }) if (f != null && f.Visible) { hiddenForCapture.Add(f); f.Visible = false; }
+        }
+        void RestoreFollowers()
+        {
+            foreach (Form f in hiddenForCapture) f.Visible = true;
+            hiddenForCapture.Clear();
+        }
+
+        // ---- camera virtual (OBS) ----
+        void RunObs(string msg, Func<string> work, Action ok)
+        {
+            if (settingsOpen) return;
+            if (msg != null) toast.ShowText(msg, null, 6000);
+            obs.VideoFile = cfg.VideoFile ?? "";
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string err;
+                try { err = work(); } catch (Exception ex) { err = ex.Message; Log.Write("RunObs: " + ex); }
+                PostToUi(delegate
+                {
+                    if (err != null) { toast.ShowText("Câmera virtual: " + err, null, 20000); return; }
+                    toast.Hide();
+                    if (ok != null) ok();
+                });
+            });
+        }
+
+        // Botao vermelho: desliga a camera virtual e fecha o OBS Studio que ficou escondido.
+        void QuitObs()
+        {
+            if (settingsOpen) return;
+            if (camRec) { toast.ShowText("Pare a gravação da webcam antes de fechar o OBS.", null, 4000); return; }
+            RunObs("Fechando o OBS...", delegate { return obs.Quit(); },
+                delegate { camBall.SetActive(false); vidBall.SetActive(false); toast.ShowText("OBS fechado. A câmera virtual está desligada.", null, 3000); });
+        }
+
+        void CamClick()
+        {
+            if (camBall.IsActive)       // ja esta no ar: clicar de novo desliga a camera virtual
+            {
+                RunObs(null, delegate { return obs.StopCam(); },
+                    delegate { camBall.SetActive(false); vidBall.SetActive(false); toast.ShowText("Câmera virtual desligada.", null, 2500); });
+                return;
+            }
+            RunObs("Ligando a webcam (na primeira vez o OBS abre escondido, pode levar uns segundos)...",
+                delegate { return obs.ShowScene(ObsController.SceneCam); },
+                delegate { camBall.SetActive(true); vidBall.SetActive(false); toast.ShowText("Webcam ao vivo na câmera virtual.", null, 2500); });
+        }
+
+        void VidClick()
+        {
+            if (vidBall.IsActive)       // ja esta no ar: clicar de novo desliga a camera virtual
+            {
+                RunObs(null, delegate { return obs.StopCam(); },
+                    delegate { camBall.SetActive(false); vidBall.SetActive(false); toast.ShowText("Câmera virtual desligada.", null, 2500); });
+                return;
+            }
+            if (string.IsNullOrEmpty(cfg.VideoFile) || !File.Exists(cfg.VideoFile)) { VidPick(true); return; }
+            RunObs("Trocando para o vídeo gravado...",
+                delegate { return obs.ShowScene(ObsController.SceneVid); },
+                delegate { camBall.SetActive(false); vidBall.SetActive(true); toast.ShowText("Vídeo gravado na câmera virtual.", null, 2500); });
+        }
+
+        void VidPick(bool thenShow)
+        {
+            string path = null;
+            Form owner = MakeOwner();
+            try
+            {
+                using (OpenFileDialog d = new OpenFileDialog())
+                {
+                    d.Title = "Escolha o vídeo da webcam";
+                    d.Filter = "Vídeos|*.mkv;*.mp4;*.mov;*.flv;*.avi;*.webm|Todos os arquivos|*.*";
+                    try { Directory.CreateDirectory(ObsController.VideosDir); d.InitialDirectory = ObsController.VideosDir; } catch { }
+                    if (d.ShowDialog(owner) == DialogResult.OK) path = d.FileName;
+                }
+            }
+            finally { owner.Close(); owner.Dispose(); }
+            if (path == null) return;
+            cfg.VideoFile = path; cfg.Save();
+            RunObs("Carregando o vídeo...",
+                delegate
+                {
+                    string err = obs.SetVideo(path);
+                    if (err == null && thenShow) err = obs.ShowScene(ObsController.SceneVid);
+                    return err;
+                },
+                delegate
+                {
+                    if (thenShow) { camBall.SetActive(false); vidBall.SetActive(true); }
+                    toast.ShowText("Vídeo escolhido: " + Path.GetFileName(path) + (thenShow ? "\nNo ar na câmera virtual." : "\nClique na bolinha roxa para colocá-lo no ar."), null, 5000);
+                });
+        }
+
+        void CamRecToggle()
+        {
+            if (camRec) { StopCamRec(); return; }
+            RunObs("Preparando a gravação da webcam...",
+                delegate { return obs.StartRecord(); },
+                delegate
+                {
+                    camRec = true;
+                    camBall.SetRecording(true); camBall.SetActive(true); vidBall.SetActive(false);
+                    recTimer.Interval = cfg.CamRecSeconds * 1000;
+                    recTimer.Start();
+                    toast.ShowText("Gravando a webcam por " + Fmt(cfg.CamRecSeconds) + ". Fique natural.\nClique na bolinha vermelha para parar antes.", null, 6000);
+                });
+        }
+
+        void StopCamRec()
+        {
+            if (!camRec) return;
+            camRec = false;
+            recTimer.Stop();
+            camBall.SetRecording(false);
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string path = null;
+                string err = obs.StopRecord(out path);
+                if (err == null && path != null)
+                {
+                    Thread.Sleep(1200);                      // o OBS termina de fechar o arquivo
+                    string e2 = obs.SetVideo(path);          // ja deixa este como o video gravado atual
+                    PostToUi(delegate
+                    {
+                        cfg.VideoFile = path; cfg.Save();
+                        toast.ShowText("Vídeo da webcam salvo e escolhido\n" + Path.GetFileName(path) + (e2 != null ? "\n(" + e2 + ")" : "\nClique na bolinha roxa para colocá-lo no ar."), path, 10000);
+                    });
+                }
+                else PostToUi(delegate { toast.ShowText("Câmera virtual: " + (err ?? "o OBS não informou o arquivo"), null, 15000); });
+            });
+        }
+
         void DoCapture()
         {
             if (busy) return;
             busy = true;
             Bitmap bmp = null;
             DateTime when = DateTime.Now;
-            bool micWas = mic != null && mic.Visible;
             try
             {
                 Rectangle scr = Screen.FromControl(this).Bounds;
                 toast.Hide();
                 Visible = false;
-                if (mic != null) mic.Visible = false;
+                HideFollowers();
                 Application.DoEvents();
                 Thread.Sleep(170);
                 if (cfg.CropMode)
@@ -2198,12 +3087,12 @@ namespace BolinhaPrint
                 bmp = null;
                 busy = false;
                 Visible = true;
-                if (mic != null) mic.Visible = micWas;
+                RestoreFollowers();
                 toast.ShowText("Erro ao capturar: " + ex.Message, null, 7000);
                 return;
             }
             Visible = true;
-            if (mic != null) mic.Visible = micWas;
+            RestoreFollowers();
             SetAlpha(HoverAlpha);
 
             if (bmp == null) { busy = false; return; } // recorte cancelado
